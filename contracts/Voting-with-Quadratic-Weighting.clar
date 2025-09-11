@@ -7,6 +7,9 @@
 (define-constant err-insufficient-funds (err u105))
 (define-constant err-invalid-proposal (err u106))
 
+(define-constant err-self-delegation (err u107))
+(define-constant err-no-delegation (err u108))
+
 (define-data-var proposal-counter uint u0)
 
 (define-map proposals
@@ -216,5 +219,110 @@
       status: (get status proposal)
     })
     err-not-found
+  )
+)
+
+
+
+
+(define-map delegations
+  { delegator: principal }
+  { delegate: principal, expires-at: uint }
+)
+
+(define-map delegation-totals
+  { delegate: principal }
+  { total-power: uint, delegator-count: uint }
+)
+
+(define-private (get-delegation-power (delegator principal))
+  (let ((delegator-balance (stx-get-balance delegator)))
+    (calculate-max-votes delegator-balance)
+  )
+)
+
+(define-read-only (get-delegation (delegator principal))
+  (map-get? delegations { delegator: delegator })
+)
+
+(define-read-only (get-delegate-power (delegate principal))
+  (default-to { total-power: u0, delegator-count: u0 } 
+    (map-get? delegation-totals { delegate: delegate })
+  )
+)
+
+(define-read-only (get-effective-voting-power (voter principal))
+  (let (
+    (own-power (get-voting-power voter))
+    (delegated-power (get total-power (get-delegate-power voter)))
+  )
+    (+ own-power delegated-power)
+  )
+)
+
+(define-public (delegate-votes (delegate principal) (duration uint))
+  (let (
+    (delegator tx-sender)
+    (expires-at (+ stacks-block-height duration))
+    (delegator-power (get-delegation-power delegator))
+  )
+    (asserts! (not (is-eq delegator delegate)) err-self-delegation)
+    
+    (match (get-delegation delegator)
+      existing-delegation
+      (let (
+        (old-delegate (get delegate existing-delegation))
+        (old-totals (get-delegate-power old-delegate))
+      )
+        (map-set delegation-totals
+          { delegate: old-delegate }
+          {
+            total-power: (- (get total-power old-totals) delegator-power),
+            delegator-count: (- (get delegator-count old-totals) u1)
+          }
+        )
+      )
+      true
+    )
+    
+    (let ((current-totals (get-delegate-power delegate)))
+      (map-set delegation-totals
+        { delegate: delegate }
+        {
+          total-power: (+ (get total-power current-totals) delegator-power),
+          delegator-count: (+ (get delegator-count current-totals) u1)
+        }
+      )
+    )
+    
+    (map-set delegations
+      { delegator: delegator }
+      { delegate: delegate, expires-at: expires-at }
+    )
+    (ok true)
+  )
+)
+
+(define-public (revoke-delegation)
+  (let ((delegator tx-sender))
+    (match (get-delegation delegator)
+      delegation-info
+      (let (
+        (delegate (get delegate delegation-info))
+        (delegator-power (get-delegation-power delegator))
+        (current-totals (get-delegate-power delegate))
+      )
+        (map-set delegation-totals
+          { delegate: delegate }
+          {
+            total-power: (- (get total-power current-totals) delegator-power),
+            delegator-count: (- (get delegator-count current-totals) u1)
+          }
+        )
+        (map-delete delegations { delegator: delegator })
+        (ok true)
+      )
+      err-no-delegation
+    )
   )
 )
