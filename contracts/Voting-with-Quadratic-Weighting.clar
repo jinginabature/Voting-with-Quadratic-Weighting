@@ -10,6 +10,10 @@
 (define-constant err-self-delegation (err u107))
 (define-constant err-no-delegation (err u108))
 
+(define-constant err-no-votes-to-withdraw (err u109))
+(define-constant err-already-withdrawn (err u110))
+(define-constant refund-percentage u80)
+
 (define-data-var proposal-counter uint u0)
 
 (define-map proposals
@@ -323,6 +327,87 @@
         (ok true)
       )
       err-no-delegation
+    )
+  )
+)
+
+
+(define-map vote-withdrawals
+  { proposal-id: uint, voter: principal }
+  { withdrawn: bool, refund-amount: uint }
+)
+
+(define-private (calculate-refund (original-cost uint))
+  (/ (* original-cost refund-percentage) u100)
+)
+
+(define-read-only (get-withdrawal-info (proposal-id uint) (voter principal))
+  (map-get? vote-withdrawals { proposal-id: proposal-id, voter: voter })
+)
+
+(define-read-only (can-withdraw-vote (proposal-id uint) (voter principal))
+  (match (get-vote proposal-id voter)
+    vote-info
+    (if (is-voting-active proposal-id)
+      (match (get-withdrawal-info proposal-id voter)
+        withdrawal-info (ok { can-withdraw: false, refund: u0 })
+        (let ((refund (calculate-refund (get cost vote-info))))
+          (ok { can-withdraw: true, refund: refund })
+        )
+      )
+      (ok { can-withdraw: false, refund: u0 })
+    )
+    (ok { can-withdraw: false, refund: u0 })
+  )
+)
+
+(define-public (withdraw-vote (proposal-id uint))
+  (let ((voter tx-sender))
+    (asserts! (is-voting-active proposal-id) err-voting-ended)
+    
+    (match (get-vote proposal-id voter)
+      vote-info
+      (begin
+        (asserts! (is-none (get-withdrawal-info proposal-id voter)) err-already-withdrawn)
+        
+        (let (
+          (vote-weight (get weight vote-info))
+          (vote-choice (get vote vote-info))
+          (original-cost (get cost vote-info))
+          (refund-amount (calculate-refund original-cost))
+          (current-weight (get-voter-weight proposal-id voter))
+        )
+          (match (get-proposal proposal-id)
+            proposal
+            (let (
+              (updated-yes (if vote-choice (- (get yes-votes proposal) vote-weight) (get yes-votes proposal)))
+              (updated-no (if vote-choice (get no-votes proposal) (- (get no-votes proposal) vote-weight)))
+              (updated-total (- (get total-weight proposal) vote-weight))
+            )
+              (map-set proposals
+                { proposal-id: proposal-id }
+                (merge proposal {
+                  yes-votes: updated-yes,
+                  no-votes: updated-no,
+                  total-weight: updated-total
+                })
+              )
+              (map-set voter-weights
+                { proposal-id: proposal-id, voter: voter }
+                (- current-weight vote-weight)
+              )
+              (map-set vote-withdrawals
+                { proposal-id: proposal-id, voter: voter }
+                { withdrawn: true, refund-amount: refund-amount }
+              )
+              (try! (as-contract (stx-transfer? refund-amount tx-sender voter)))
+              (ok refund-amount)
+            )
+            err-not-found
+          )
+        )
+      )
+      err-no-votes-to-withdraw
     )
   )
 )
