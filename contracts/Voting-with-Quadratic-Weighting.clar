@@ -411,3 +411,93 @@
     )
   )
 )
+
+(define-map proposal-snapshots
+  { proposal-id: uint }
+  { snapshot-block: uint }
+)
+
+(define-map snapshot-balances
+  { proposal-id: uint, voter: principal }
+  { balance: uint, cached: bool }
+)
+
+(define-read-only (get-snapshot-block (proposal-id uint))
+  (match (map-get? proposal-snapshots { proposal-id: proposal-id })
+    snapshot-info (some (get snapshot-block snapshot-info))
+    none
+  )
+)
+
+(define-read-only (get-snapshot-balance (proposal-id uint) (voter principal))
+  (match (map-get? snapshot-balances { proposal-id: proposal-id, voter: voter })
+    balance-info (get balance balance-info)
+    (stx-get-balance voter)
+  )
+)
+
+(define-read-only (get-snapshot-voting-power (proposal-id uint) (voter principal))
+  (let ((snapshot-balance (get-snapshot-balance proposal-id voter)))
+    (calculate-max-votes snapshot-balance)
+  )
+)
+
+(define-public (cache-snapshot-balance (proposal-id uint))
+  (let (
+    (voter tx-sender)
+    (current-balance (stx-get-balance tx-sender))
+  )
+    (asserts! (is-some (get-snapshot-block proposal-id)) err-not-found)
+    (map-set snapshot-balances
+      { proposal-id: proposal-id, voter: voter }
+      { balance: current-balance, cached: true }
+    )
+    (ok current-balance)
+  )
+)
+
+(define-public (vote-with-snapshot (proposal-id uint) (vote-choice bool) (weight uint))
+  (let (
+    (voter tx-sender)
+    (snapshot-balance (get-snapshot-balance proposal-id voter))
+    (cost (calculate-quadratic-cost weight))
+    (max-votes (calculate-max-votes snapshot-balance))
+    (current-weight (get-voter-weight proposal-id voter))
+    (new-total-weight (+ current-weight weight))
+  )
+    (asserts! (is-some (get-proposal proposal-id)) err-not-found)
+    (asserts! (is-voting-active proposal-id) err-voting-not-started)
+    (asserts! (<= new-total-weight max-votes) err-insufficient-funds)
+    (asserts! (>= snapshot-balance cost) err-insufficient-funds)
+    
+    (try! (stx-burn? cost tx-sender))
+    
+    (match (get-proposal proposal-id)
+      proposal
+      (let (
+        (updated-yes (if vote-choice (+ (get yes-votes proposal) weight) (get yes-votes proposal)))
+        (updated-no (if vote-choice (get no-votes proposal) (+ (get no-votes proposal) weight)))
+        (updated-total (+ (get total-weight proposal) weight))
+      )
+        (map-set proposals
+          { proposal-id: proposal-id }
+          (merge proposal {
+            yes-votes: updated-yes,
+            no-votes: updated-no,
+            total-weight: updated-total
+          })
+        )
+        (map-set votes
+          { proposal-id: proposal-id, voter: voter }
+          { vote: vote-choice, weight: weight, cost: cost }
+        )
+        (map-set voter-weights
+          { proposal-id: proposal-id, voter: voter }
+          new-total-weight
+        )
+        (ok true)
+      )
+      err-not-found
+    )
+  )
+)
